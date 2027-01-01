@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Squat side view</title>
+<style>
+:root{color-scheme:dark;--bg:#14181c;--panel:#222a31;--ink:#f2f4f5;--line:#4b5863;--go:#37d67a}
+body{margin:0;padding:env(safe-area-inset-top) 12px env(safe-area-inset-bottom);background:var(--bg);color:var(--ink);font:16px -apple-system,system-ui,sans-serif}
+h1{font-size:20px}
+canvas{width:100%;max-height:72vh;object-fit:contain;background:#000}
+video{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+.bar{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+button,.file{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:12px 14px;font:inherit}
+table{width:100%;border-collapse:collapse;text-align:right}
+td,th{padding:6px;border-bottom:1px solid var(--line)}
+</style>
+</head>
+<body>
+<h1>Squat side view</h1>
+<p id="msg">Loading the pose model…</p>
+<canvas id="c" width="720" height="960"></canvas>
+<video id="v" playsinline muted></video>
+<div class="bar">
+<button id="live" disabled>Start camera</button>
+<button id="flip" disabled>Switch camera</button>
+<label class="file">Analyse a video <input id="file" type="file" accept="video/*" disabled></label>
+<button id="rec" disabled>Record with markings</button>
+<button id="csv">Export reps</button>
+<button id="reset">Reset reps</button>
+</div>
+<div id="out"></div>
+<table><thead><tr><th>Rep</th><th>Knee bend</th><th>Depth</th><th>Max lean</th><th>Down s</th><th>Up s</th></tr></thead><tbody id="rows"></tbody></table>
+<script type="module">
+const $=id=>document.getElementById(id), c=$('c'), g=c.getContext('2d'), v=$('v');
+let model, facing='environment', stream, isFile=false, last=-1, smooth, reps=[], rep, standT=0, trail=[], recorder, chunks;
+
+const reset=()=>{rep=null;smooth=null;trail=[];standT=0;last=-1};
+
+try{
+  const m=await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+  const files=await m.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+  model=await m.PoseLandmarker.createFromOptions(files,{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task',delegate:'GPU'},runningMode:'VIDEO',numPoses:1});
+  ['live','flip','file','rec'].forEach(i=>$(i).disabled=false);
+  $('msg').textContent='Stand side-on, whole body in frame, phone at hip height.';
+  requestAnimationFrame(loop);
+}catch(e){$('msg').textContent='The model did not load. Check your connection and reload. '+e.message}
+
+function stop(){stream?.getTracks().forEach(t=>t.stop());stream=null;v.srcObject=null}
+async function camera(){
+  stop();reset();isFile=false;v.removeAttribute('src');
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:1280},height:{ideal:720}},audio:false});
+    v.srcObject=stream;await v.play();
+  }catch(e){$('msg').textContent='Camera blocked. Open this page over https and allow camera access.'}
+}
+$('live').onclick=camera;
+$('flip').onclick=()=>{facing=facing==='user'?'environment':'user';camera()};
+$('file').onchange=e=>{const f=e.target.files[0];if(!f)return;stop();reset();isFile=true;v.src=URL.createObjectURL(f);v.play()};
+
+function loop(){
+  requestAnimationFrame(loop);
+  if(v.readyState<2||v.currentTime===last)return;
+  last=v.currentTime;
+  if(c.width!==v.videoWidth){c.width=v.videoWidth;c.height=v.videoHeight}
+  g.drawImage(v,0,0,c.width,c.height);
+  const p=model.detectForVideo(v,performance.now()).landmarks[0];
+  if(p)analyse(p,isFile?v.currentTime:performance.now()/1000);
+  else banner('No athlete found','#ffb020');
+}
+
+const angle=(a,b,d)=>{let x=Math.abs(Math.atan2(d.y-b.y,d.x-b.x)-Math.atan2(a.y-b.y,a.x-b.x))*180/Math.PI;return x>180?360-x:x};
+const fromVertical=(low,high)=>Math.atan2(Math.abs(high.x-low.x),low.y-high.y)*180/Math.PI;
+
+function analyse(p,t){
+  const score=ids=>ids.reduce((s,i)=>s+(p[i].visibility??0),0)/ids.length;
+  const L=[11,23,25,27,29,31], R=[12,24,26,28,30,32];
+  const side=score(L)>score(R)?L:R;
+  if(score(side)<0.5){rep=null;standT=0;return banner('Get your whole body in frame','#ffb020')}
+  const raw=side.map(i=>({x:p[i].x*c.width,y:p[i].y*c.height}));
+  smooth=smooth?raw.map((q,i)=>({x:smooth[i].x*.5+q.x*.5,y:smooth[i].y*.5+q.y*.5})):raw;
+  const [sh,hip,knee,ank,heel,toe]=smooth;
+  const bend=180-angle(hip,knee,ank), hipA=angle(sh,hip,knee), lean=fromVertical(hip,sh), shin=fromVertical(ank,knee);
+  const deep=hip.y>=knee.y;
+
+  if(!rep){
+    if(bend<25)standT=t;
+    else if(bend>40&&standT){rep={start:standT,bottom:t,bend,lean,deep};trail=[]}
+  }else{
+    if(bend>rep.bend){rep.bend=bend;rep.bottom=t}
+    rep.lean=Math.max(rep.lean,lean);rep.deep||=deep;
+    trail.push(hip);
+    if(bend<25){
+      reps.push({n:reps.length+1,bend:Math.round(rep.bend),depth:rep.deep?'Yes':'No',lean:Math.round(rep.lean),down:(rep.bottom-rep.start).toFixed(1),up:(t-rep.bottom).toFixed(1)});
+      rep=null;standT=t;table();
+    }
+  }
+
+  const u=c.width/100, leanCol=lean>60?'#ff4d4f':lean>45?'#ffb020':'#37d67a';
+  const line=(a,b,col,w=u*.9)=>{g.strokeStyle=col;g.lineWidth=w;g.lineCap='round';g.beginPath();g.moveTo(a.x,a.y);g.lineTo(b.x,b.y);g.stroke()};
+  trail.forEach((q,i)=>i&&line(trail[i-1],q,'#4cc9f0',u*.4));
+  line({x:0,y:knee.y},{x:c.width,y:knee.y},deep?'#37d67a':'#ffffff88',u*.25);
+  line(sh,hip,leanCol);
+  [[hip,knee],[knee,ank],[ank,heel],[heel,toe],[ank,toe]].forEach(([a,b])=>line(a,b,deep?'#37d67a':'#fff'));
+  smooth.forEach(q=>{g.fillStyle='#4cc9f0';g.beginPath();g.arc(q.x,q.y,u*1.1,0,7);g.fill()});
+  label(`${Math.round(bend)}° knee bend`,knee.x+u*3,knee.y,u);
+  label(`${Math.round(hipA)}° hip`,hip.x+u*3,hip.y,u);
+  label(`${Math.round(shin)}° shin`,ank.x+u*3,ank.y-u*3,u);
+  label(`${Math.round(lean)}° trunk lean`,sh.x+u*3,sh.y,u);
+  banner(`Reps ${reps.length}  ${deep?'Depth reached':rep?'Go lower':'Ready'}`,deep?'#37d67a':'#fff');
+}
+function label(text,x,y,u){
+  g.font=`bold ${u*3.6}px system-ui`;const w=g.measureText(text).width;
+  x=Math.min(x,c.width-w-u);
+  g.fillStyle='#000b';g.fillRect(x-u,y-u*3.6,w+u*2,u*5);
+  g.fillStyle='#fff';g.fillText(text,x,y);
+}
+function banner(text,col){
+  const u=c.width/100;g.fillStyle='#000c';g.fillRect(0,0,c.width,u*10);
+  g.fillStyle=col;g.font=`bold ${u*5}px system-ui`;g.fillText(text,u*3,u*7);
+}
+function table(){$('rows').innerHTML=reps.map(r=>`<tr><td>${r.n}</td><td>${r.bend}°</td><td>${r.depth}</td><td>${r.lean}°</td><td>${r.down}</td><td>${r.up}</td></tr>`).join('')}
+
+function save(blob,name,text){
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.textContent=text;
+  $('out').replaceChildren(a);a.style.color='var(--go)';
+}
+$('rec').onclick=()=>{
+  if(recorder?.state==='recording'){recorder.stop();$('rec').textContent='Record with markings';return}
+  if(!window.MediaRecorder){$('msg').textContent='This browser cannot record. Use iPhone screen recording.';return}
+  chunks=[];recorder=new MediaRecorder(c.captureStream(30));
+  recorder.ondataavailable=e=>chunks.push(e.data);
+  recorder.onstop=()=>save(new Blob(chunks,{type:recorder.mimeType}),recorder.mimeType.includes('mp4')?'squat.mp4':'squat.webm','Save the recorded video');
+  recorder.start();$('rec').textContent='Stop recording';
+};
+$('csv').onclick=()=>save(new Blob(['rep,knee_bend,depth,max_lean,down_s,up_s\n'+reps.map(r=>Object.values(r).join()).join('\n')],{type:'text/csv'}),'reps.csv','Save the rep file');
+$('reset').onclick=()=>{reps=[];reset();table()};
+</script>
+</body>
+</html>
